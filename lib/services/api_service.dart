@@ -1,9 +1,5 @@
 // lib/services/api_service.dart
 // Service untuk komunikasi dengan backend RESIK (backend_admin, port 5000)
-//
-// Tahap 1: daftar/login, profil, setor sampah + foto, riwayat setoran.
-// Tahap 2 (belum ada di backend): tukar saldo, rekening, notifikasi, titik setor.
-// Fungsi Tahap 2 di bawah dibuat kosong agar layar tetap terbuka tanpa error.
 
 import 'dart:convert';
 import 'dart:typed_data';
@@ -14,12 +10,102 @@ import 'package:http_parser/http_parser.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ApiService {
-  // Emulator Android: 10.0.2.2. HP asli: jalankan dengan
-  //   flutter run --dart-define=API_BASE_URL=http://IP-LAPTOP:5000/api
+  static const _apiBaseUrlKey = 'resik_api_base_url';
+  static String? _savedBaseUrl;
+
+  // Alamat server dapat diubah dari layar login karena IP laptop berubah antarjaringan.
   static String get baseUrl {
     const configuredUrl = String.fromEnvironment('API_BASE_URL');
     if (configuredUrl.isNotEmpty) return configuredUrl;
-    return kIsWeb ? 'http://localhost:5000/api' : 'http://10.0.2.2:5000/api';
+    if (_savedBaseUrl != null) return _savedBaseUrl!;
+    if (kIsWeb) return 'http://localhost:5000/api';
+    // Android development uses `adb reverse tcp:5000 tcp:5000`, so the
+    // backend is reachable through the device loopback address. A LAN IP
+    // must be configured explicitly when the app is not connected through
+    // ADB (for example: http://192.168.0.103:5000/api).
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return 'http://127.0.0.1:5000/api';
+    }
+    return 'http://127.0.0.1:5000/api';
+  }
+
+  static String connectionErrorMessage(Object error) {
+    final message = error.toString();
+    final normalized = message.toLowerCase();
+    if (normalized.contains('no route to host') ||
+        normalized.contains('connection refused') ||
+        normalized.contains('failed host lookup') ||
+        normalized.contains('network is unreachable')) {
+      return 'Perangkat tidak dapat menjangkau backend. Pastikan backend '
+          'berjalan di port 5000 dan HP/laptop berada di jaringan yang sama. '
+          'Jika memakai USB, jalankan: adb reverse tcp:5000 tcp:5000 lalu '
+          'gunakan http://127.0.0.1:5000/api.';
+    }
+    return message;
+  }
+
+  static Future<void> loadSavedBaseUrl() async {
+    final prefs = await SharedPreferences.getInstance();
+    _savedBaseUrl = prefs.getString(_apiBaseUrlKey);
+  }
+
+  static String normalizeBaseUrl(String value) {
+    var input = value.trim();
+    if (input.isEmpty) {
+      throw const FormatException('Alamat server wajib diisi.');
+    }
+    if (!input.contains('://')) input = 'http://$input';
+
+    final uri = Uri.tryParse(input);
+    if (uri == null ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.hasPort && (uri.port < 1 || uri.port > 65535))) {
+      throw const FormatException(
+        'Masukkan alamat server yang valid, misalnya http://192.168.1.10:5000/api.',
+      );
+    }
+
+    final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+    final apiPath = path.endsWith('/api') ? path : '$path/api';
+    return uri
+        .replace(path: apiPath)
+        .toString()
+        .replaceFirst(RegExp(r'/$'), '');
+  }
+
+  static Future<void> saveBaseUrl(String value) async {
+    final normalizedUrl = normalizeBaseUrl(value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_apiBaseUrlKey, normalizedUrl);
+    _savedBaseUrl = normalizedUrl;
+  }
+
+  static Future<void> resetBaseUrl() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_apiBaseUrlKey);
+    _savedBaseUrl = null;
+  }
+
+  static Future<void> testBaseUrl(String value) async {
+    final normalizedUrl = normalizeBaseUrl(value);
+    final response = await http
+        .get(Uri.parse('$normalizedUrl/health'))
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        'Server merespons dengan status ${response.statusCode}.',
+        response.statusCode,
+      );
+    }
+    final body = jsonDecode(response.body);
+    if (body is! Map<String, dynamic> || body['success'] != true) {
+      throw const FormatException('Respons health check server tidak valid.');
+    }
   }
 
   // ────────────────────────────────────────────────────────────
@@ -83,31 +169,59 @@ class ApiService {
     }
   }
 
-  static Future<String> _profilePhotoStorageKey() async {
-    final user = await getUser();
-    final userId = user?['id']?.toString();
-    return 'resik_profile_photo_${userId ?? 'guest'}';
+  static String? profilePhotoUrl(String? photo) {
+    final value = photo?.trim();
+    if (value == null || value.isEmpty) return null;
+
+    final parsed = Uri.tryParse(value);
+    if (parsed != null && parsed.hasScheme) return parsed.toString();
+
+    final uploadPath = value.startsWith('/uploads/')
+        ? value
+        : '/uploads/${value.replaceFirst(RegExp(r'^/+'), '')}';
+    return Uri.parse(baseUrl).resolve(uploadPath).toString();
   }
 
-  static Future<Uint8List?> getProfilePhoto() async {
-    final prefs = await SharedPreferences.getInstance();
-    final encoded = prefs.getString(await _profilePhotoStorageKey());
-    if (encoded == null) return null;
-    try {
-      return base64Decode(encoded);
-    } on FormatException {
-      throw const FormatException('Foto profil tersimpan tidak valid.');
+  static Future<Uint8List?> getProfilePhoto([String? photoPath]) async {
+    var path = photoPath;
+    if (path == null) {
+      final response = await getProfilSaya();
+      final data = response['data'];
+      if (data is! Map<String, dynamic>) {
+        throw const FormatException(
+          'Data foto profil dari server tidak valid.',
+        );
+      }
+      path = data['foto']?.toString();
     }
+
+    final url = profilePhotoUrl(path);
+    if (url == null) return null;
+
+    final headers = <String, String>{};
+    final token = await getToken();
+    if (token != null) headers['Authorization'] = 'Bearer $token';
+    final response = await http
+        .get(Uri.parse(url), headers: headers)
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        'Foto profil gagal dimuat dari server.',
+        response.statusCode,
+      );
+    }
+    return response.bodyBytes;
   }
 
-  static Future<void> saveProfilePhoto(Uint8List photo) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(await _profilePhotoStorageKey(), base64Encode(photo));
-  }
-
-  static Future<void> clearProfilePhoto() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(await _profilePhotoStorageKey());
+  static Future<void> uploadProfilePhoto(Uint8List photo) async {
+    await postMultipart(
+      '/app/me/foto',
+      fields: const {},
+      fileField: 'foto',
+      fileBytes: photo,
+      fileName: 'foto-profil.jpg',
+      method: 'PUT',
+    );
   }
 
   static Future<void> logout() async {
@@ -192,6 +306,31 @@ class ApiService {
     return _parseResponse(res);
   }
 
+  static Future<Map<String, dynamic>> patch(
+    String path,
+    Map<String, dynamic> body, {
+    bool auth = true,
+  }) async {
+    final res = await http
+        .patch(
+          Uri.parse('$baseUrl$path'),
+          headers: await _headers(auth: auth),
+          body: jsonEncode(body),
+        )
+        .timeout(const Duration(seconds: 20));
+    return _parseResponse(res);
+  }
+
+  static Future<Map<String, dynamic>> delete(
+    String path, {
+    bool auth = true,
+  }) async {
+    final res = await http
+        .delete(Uri.parse('$baseUrl$path'), headers: await _headers(auth: auth))
+        .timeout(const Duration(seconds: 20));
+    return _parseResponse(res);
+  }
+
   /// Kirim form multipart (teks + satu file gambar).
   /// Content-Type jangan diisi manual: boundary diisi otomatis oleh http.
   static Future<Map<String, dynamic>> postMultipart(
@@ -201,8 +340,9 @@ class ApiService {
     required Uint8List fileBytes,
     required String fileName,
     bool auth = true,
+    String method = 'POST',
   }) async {
-    final request = http.MultipartRequest('POST', Uri.parse('$baseUrl$path'));
+    final request = http.MultipartRequest(method, Uri.parse('$baseUrl$path'));
     if (auth) {
       final token = await getToken();
       if (token != null) request.headers['Authorization'] = 'Bearer $token';
@@ -258,6 +398,14 @@ class ApiService {
     return result;
   }
 
+  static Future<Map<String, dynamic>> loginWithGoogle(String idToken) async {
+    final result = await post('/auth/nasabah/google', {
+      'id_token': idToken,
+    }, auth: false);
+    await _saveAuthResult(result, rememberMe: true);
+    return result;
+  }
+
   /// Registrasi nasabah baru (akun langsung muncul di web admin)
   static Future<Map<String, dynamic>> register({
     required String nama,
@@ -303,8 +451,12 @@ class ApiService {
     required bool rememberMe,
   }) async {
     final data = result['data'];
-    final token = data is Map<String, dynamic> ? data['token'] : result['token'];
-    final user = data is Map<String, dynamic> ? (data['nasabah'] ?? data) : null;
+    final token = data is Map<String, dynamic>
+        ? data['token']
+        : result['token'];
+    final user = data is Map<String, dynamic>
+        ? (data['nasabah'] ?? data)
+        : null;
     if (token is! String || token.isEmpty || user is! Map<String, dynamic>) {
       throw ApiException('Respons autentikasi server tidak lengkap', 500);
     }
@@ -379,6 +531,10 @@ class ApiService {
     return get('/app/setoran');
   }
 
+  static Future<Map<String, dynamic>> getSetoranDetail(int id) async {
+    return get('/app/setoran/$id');
+  }
+
   /// Kirim satu setoran berisi 1..n jenis sampah + foto bukti timbangan.
   /// items: [{ 'jenis_sampah_id': 1, 'berat': 2.5 }, ...]
   static Future<Map<String, dynamic>> kirimSetoran({
@@ -400,6 +556,23 @@ class ApiService {
   }
 
   // ────────────────────────────────────────────────────────────
+  // >>> BARU: CHATBOT  (backend: POST /api/app/chatbot, wajib login)
+  // history: [{ 'role': 'user' | 'model', 'text': '...' }, ...]
+  // ────────────────────────────────────────────────────────────
+
+  static Future<String> kirimChat(
+    String message,
+    List<Map<String, String>> history,
+  ) async {
+    final res = await post('/app/chatbot', {
+      'message': message,
+      'history': history,
+    });
+    return '${res['reply']}';
+  }
+  // <<< BARU SELESAI
+
+  // ────────────────────────────────────────────────────────────
   // JENIS SAMPAH & HARGA  (backend: /api/app/jenis-sampah, wajib login)
   // ────────────────────────────────────────────────────────────
 
@@ -417,6 +590,10 @@ class ApiService {
     final profil = (await getProfilSaya())['data'] as Map<String, dynamic>;
     final setoran = _rows((await getSetoranSaya())['data']);
     final jenis = _rows((await getJenisSampah())['data']);
+    final notificationResponse = await getNotifikasi();
+    final titikSetor = _rows((await getTitikSetor())['data']);
+    final unreadNotifications =
+        int.tryParse('${notificationResponse['belum_dibaca']}') ?? 0;
 
     final now = DateTime.now();
     var totalKg = 0.0;
@@ -433,8 +610,8 @@ class ApiService {
         if (tanggal != null &&
             tanggal.year == now.year &&
             tanggal.month == now.month) {
-          saldoMasukBulanIni +=
-              (num.tryParse('${s['total_nilai']}') ?? 0).round();
+          saldoMasukBulanIni += (num.tryParse('${s['total_nilai']}') ?? 0)
+              .round();
         }
       }
       if (status != 'ditolak' && tanggal != null) {
@@ -448,13 +625,14 @@ class ApiService {
       'data': <String, dynamic>{
         'profile': <String, dynamic>{
           'nama': profil['nama'],
+          'foto': profil['foto'],
           'saldo': profil['saldo'],
           'total_setoran': totalKg,
         },
         'summary': <String, dynamic>{
           'jumlah_transaksi': setoran.length,
           'saldo_masuk_bulan_ini': saldoMasukBulanIni,
-          'notifikasi_belum_dibaca': 0,
+          'notifikasi_belum_dibaca': unreadNotifications,
         },
         'monthly_deposits': <Map<String, dynamic>>[
           for (final e in perBulan.entries)
@@ -469,52 +647,80 @@ class ApiService {
         'prices': jenis
             .map((j) => <String, dynamic>{...j, 'satuan': 'kg'})
             .toList(),
-        'drop_points': <Map<String, dynamic>>[],
+        'drop_points': titikSetor,
       },
     };
   }
 
-  // ────────────────────────────────────────────────────────────
-  // TAHAP 2: belum ada di backend admin (dibuat kosong / pesan jelas)
-  // ────────────────────────────────────────────────────────────
-
   static Future<Map<String, dynamic>> getMetodePencairanSaya() async =>
-      <String, dynamic>{'data': <dynamic>[]};
+      get('/app/pencairan/metode');
 
   static Future<Map<String, dynamic>> tambahMetodePencairan({
     required String metode,
     required String namaPemilik,
     required String nomorRekening,
   }) async {
-    throw ApiException('Fitur rekening pencairan belum tersedia.', 501);
+    return post('/app/pencairan/metode', {
+      'metode': metode,
+      'nama_pemilik': namaPemilik,
+      'nomor_rekening': nomorRekening,
+    });
   }
 
   static Future<Map<String, dynamic>> jadikanMetodePencairanUtama(
     int id,
   ) async {
-    throw ApiException('Fitur rekening pencairan belum tersedia.', 501);
+    return put('/app/pencairan/metode/$id/utama', {});
   }
+
+  static Future<Map<String, dynamic>> hapusMetodePencairan(int id) async =>
+      delete('/app/pencairan/metode/$id');
 
   static Future<Map<String, dynamic>> tarikSaldo({
     required int jumlah,
     required String metode,
     required String nomorTujuan,
   }) async {
-    throw ApiException('Fitur tukar saldo belum tersedia.', 501);
+    final response = await post('/app/pencairan/tarik', {
+      'jumlah': jumlah,
+      'metode': metode,
+      'nomor_tujuan': nomorTujuan,
+    });
+    final data = response['data'];
+    if (data is! Map<String, dynamic>) {
+      throw ApiException('Respons penarikan tidak valid', 500);
+    }
+    final profile = await getProfilSaya();
+    final profileData = profile['data'];
+    final saldoAkhir = profileData is Map<String, dynamic>
+        ? profileData['saldo']
+        : null;
+    return <String, dynamic>{
+      'data': <String, dynamic>{
+        ...data,
+        'jumlah': data['jumlah'] ?? jumlah,
+        'saldo_akhir': saldoAkhir,
+      },
+    };
   }
 
   static Future<Map<String, dynamic>> getRiwayatTransaksi({
     String? tipe,
-  }) async => <String, dynamic>{'data': <dynamic>[]};
+  }) async {
+    if (tipe == 'keluar') {
+      return get('/app/pencairan/riwayat');
+    }
+    return get('/app/setoran');
+  }
 
   static Future<Map<String, dynamic>> getNotifikasi() async =>
-      <String, dynamic>{'data': <dynamic>[]};
+      get('/app/notifikasi');
 
   static Future<Map<String, dynamic>> tandaiNotifikasiBaca(int id) async =>
-      <String, dynamic>{'success': true};
+      patch('/app/notifikasi/$id/baca', {});
 
   static Future<Map<String, dynamic>> getTitikSetor() async =>
-      <String, dynamic>{'data': <dynamic>[]};
+      get('/app/titik-setor');
 }
 
 // Custom exception

@@ -1,8 +1,8 @@
 # RESIK Nasabah (Flutter)
 
 Aplikasi nasabah RESIK terhubung ke RESIK Backend di `http://localhost:5000/api`
-untuk web dan `http://10.0.2.2:5000/api` untuk Android emulator. Nilai dasar URL
-bisa diubah dengan `--dart-define=API_BASE_URL=http://<host>:5000/api`.
+untuk web dan `http://127.0.0.1:5000/api` untuk Android dengan port forwarding
+ADB. Nilai URL bisa diubah dengan `--dart-define=API_BASE_URL=http://<host>:5000/api`.
 
 Jalankan backend, migrasikan database, dan isi data demo lebih dulu. Kemudian
 jalankan preview Flutter Web:
@@ -11,8 +11,16 @@ jalankan preview Flutter Web:
 flutter run -d web-server --web-hostname 0.0.0.0 --web-port 8080
 ```
 
-Untuk Android emulator, jalankan `flutter run` dan gunakan API default `10.0.2.2`.
-Pada perangkat fisik, gunakan IP LAN komputer melalui `API_BASE_URL`.
+Untuk Android yang terhubung via USB, teruskan port backend ke perangkat sebelum
+menjalankan aplikasi:
+
+```bash
+adb reverse tcp:5000 tcp:5000
+flutter run
+```
+
+Tanpa port forwarding, atur `API_BASE_URL` ke alamat backend yang bisa dijangkau
+perangkat. Android emulator biasanya memakai `http://10.0.2.2:5000/api`.
 
 Login demo nasabah dibuat oleh `backend/src/db/seed.js`.
 
